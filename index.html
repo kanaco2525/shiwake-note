@@ -128,6 +128,18 @@ details.det .full{margin:var(--sp1) 0 0;padding:var(--sp2) var(--sp3);background
 .dupbtns{display:flex;flex-wrap:wrap;gap:var(--sp1)}
 .dupbtn{min-height:44px;border:1px solid var(--navy);background:#fff;color:var(--navy);border-radius:6px;font:inherit;font-size:var(--fs-note);padding:0 var(--sp3);cursor:pointer}
 .dupbtn[aria-pressed="true"]{background:var(--navy);color:#fff;font-weight:700}
+.tsstrip{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp1) var(--sp3);margin:0 0 var(--sp3);font-size:var(--fs-note)}
+.tsstrip .ts-status{color:var(--navy-d);flex:1 1 200px;min-width:0}
+.tsstrip .ts-note{flex:1 1 100%;color:var(--navy-d);margin:0}
+.tsstrip .ts-note:empty,.tsstrip .ts-note.hold{display:none}
+.ts-p{margin:0 0 var(--sp2)}
+.tstoast{position:fixed;left:var(--sp3);right:var(--sp3);bottom:var(--sp3);z-index:20;max-width:640px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp2) var(--sp3);padding:var(--sp3);border:2px solid var(--navy);border-radius:8px;background:#fff;color:var(--navy-d);font-size:var(--fs-note)}
+.tstoast.ok{border-color:var(--green);background:var(--green-bg);pointer-events:none}
+.tstoast.ng{border-color:var(--red);background:var(--red-bg)}
+.tstoast .tt-k{font-weight:700;white-space:nowrap}
+.tstoast .tt-m{flex:1 1 220px;min-width:0;margin:0}
+.tstoast .tt-x{flex:0 0 auto}
+.ts-done{margin:var(--sp3) 0 0}
 .gnav{margin:0 0 var(--sp2);scroll-margin-top:96px}
 .gnav-row{display:flex;flex-wrap:wrap;gap:var(--sp2);align-items:center}
 .gnav-row select{max-width:100%;min-width:0;flex:1 1 220px}
@@ -216,7 +228,7 @@ footer .disc{border:1px solid var(--line);background:#fff;border-radius:6px;padd
 <script>
 'use strict';
 /* =====================================================================
-   SHIWAKE NOTE — 単一HTML / 外部通信なし / 永続保存なし
+   SHIWAKE NOTE — 単一HTML / 外部通信なし / 一時保存を選択しない限り、作業データを永続保存しない（本人が「一時保存」を押したときだけ、このブラウザ内に保存）
    ===================================================================== */
 
 // ==CORE-START== （DOMに依存しない処理。テスト用に分離）
@@ -852,6 +864,75 @@ function verifyOutput(text, records){
   return { headOk, outCount: data.length, outSum, inSum, colsOk: data.every(r => r.length === 6), amountTextOk };
 }
 // ==CORE-END==
+
+// ==TSCORE-START== （一時保存：DOMに依存しない処理。保存先には、触れない。テスト用に分離）
+const TS_KEY = 'shiwake-note:v1:work';   // 保存先のキー（1つだけ）。名前の衝突を防ぐ接頭辞で、他の同一オリジンのページからのアクセスを防ぐものではない
+const TS_FORMAT = 1, TS_LOGIC = 'L1', TS_DAYS = 7, TS_MAX_JSON = 2000000, TS_MAX_TEXT = 1500000, TS_MAX_PROFILE = 20000;   // 形式バージョン・仕分けロジックの版・期限（このツール独自の7日）・保存サイズの上限
+const TS_DAY_MS = 86400000;
+const TS_KEYS = ['fmt', 'app', 'logic', 'savedAt', 'expiresAt', 'saveId', 'step', 'profile', 'csv', 'finals', 'dups', 'tools', 'sum'];
+const TS_TOOL = { [CAT.BIZ]: 'B', [CAT.PRIV]: 'P', [CAT.CHK]: 'C' }, TS_DUP = { unconfirmed: 'u', separate: 's', duplicate: 'd' }, TS_DUP_BACK = { u: 'unconfirmed', s: 'separate', d: 'duplicate' };
+function tsFnv(str){   // 破損・意図しない変更の検出用のチェックサム（FNV-1a 32bit）。悪意のある改ざんを、防ぐものではない
+  let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h.toString(16).padStart(8, '0');
+}
+function tsWorkFrom(profile, src, step, records){   // 画面の状態から、保存する内容（元のCSVテキストと、本人の入力・確定）を取り出す。仕分けの結果・理由は、保存しない
+  const p = { content: String(profile.content), tools: String(profile.tools), place: String(profile.place), other: String(profile.other) };
+  if (records.length && !(src && typeof src.text === 'string')) return { error: 'no-source' };
+  return { profile: p, step, csv: records.length ? { name: String(src.fileName), text: src.text, interp: src.interp || null } : null,
+    finals: records.map(r => r.finalCategory === '事業' ? 'B' : r.finalCategory === '私用' ? 'P' : '-').join(''),
+    dups: records.map(r => r.dupGroup ? TS_DUP[dupStatusOf(r)] : '-').join(''),
+    tools: records.map(r => TS_TOOL[r.toolCategory] || '?').join('') };
+}
+const tsDigest = w => tsFnv(JSON.stringify([w.profile, w.csv && [w.csv.name, w.csv.interp, w.csv.text.length, tsFnv(w.csv.text)], w.finals, w.dups]));   // 未保存の変更の検出用（画面の移動は、含めない）
+function tsEncode(work, now, saveId){
+  const payload = { fmt: TS_FORMAT, app: 'SHIWAKE NOTE', logic: TS_LOGIC, savedAt: now, expiresAt: now + TS_DAYS * TS_DAY_MS, saveId, step: work.step, profile: work.profile, csv: work.csv, finals: work.finals, dups: work.dups, tools: work.tools };
+  payload.sum = tsFnv(JSON.stringify(payload));
+  const json = JSON.stringify(payload);
+  if (json.length > TS_MAX_JSON) return { ok: false, code: 'too-large', msg: '保存できる大きさの上限（約2MB）を超えています。' };
+  const chk = tsDecode(json, now);   // 復元のときと同じ検証を、保存の前に行う（復元できない内容を、保存しない。保存と復元の条件の食い違いを、構造で防ぐ）
+  if (!chk.ok) {
+    const big = work.csv && work.csv.text.length > TS_MAX_TEXT, longKey = ['content', 'tools', 'place', 'other'].find(k => work.profile[k].length > TS_MAX_PROFILE);
+    return { ok: false, code: 'not-restorable', msg: big ? 'CSVの大きさ（' + work.csv.text.length + '字）が、一時保存で復元できる上限（' + TS_MAX_TEXT + '字）を超えています。' : longKey ? 'プロフィールの1項目が、一時保存できる上限（' + TS_MAX_PROFILE + '字）を超えています。' : '復元できない内容のため、保存しませんでした（' + chk.msg + '）。' };
+  }
+  return { ok: true, json, p: chk.p };
+}
+const TS_FAIL = (code, msg) => ({ ok: false, code, msg });
+function tsDecode(json, now){   // 保存データを、無条件に信用せず、構造・値を検証する。検証に成功したものだけを返す
+  if (typeof json !== 'string' || json.length > TS_MAX_JSON) return TS_FAIL('invalid', '保存データの大きさが不正です。');
+  let p; try { p = JSON.parse(json); } catch (e) { return TS_FAIL('corrupt', '保存データを読み取れません（破損している可能性があります）。'); }
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return TS_FAIL('corrupt', '保存データの形式が不正です。');
+  if (Object.keys(p).some(k => !TS_KEYS.includes(k))) return TS_FAIL('corrupt', '保存データに、想定外の項目があります。');
+  if (p.fmt !== TS_FORMAT || p.app !== 'SHIWAKE NOTE') return TS_FAIL('version', '保存データの形式のバージョンが、このツールと一致しません。');
+  if (p.logic !== TS_LOGIC) return TS_FAIL('logic', '仕分けロジックのバージョンが、保存時と一致しません。');
+  const { sum, ...rest } = p; if (typeof sum !== 'string' || tsFnv(JSON.stringify(rest)) !== sum) return TS_FAIL('corrupt', '保存データが、破損または変更されている可能性があります（チェックサムが一致しません）。');
+  if (!Number.isFinite(p.savedAt) || !Number.isFinite(p.expiresAt) || p.expiresAt !== p.savedAt + TS_DAYS * TS_DAY_MS) return TS_FAIL('invalid', '保存日時または期限が不正です。');
+  if (p.savedAt > now + TS_DAY_MS) return TS_FAIL('invalid', '保存日時が、現在より先の日時になっています。');
+  if (now >= p.expiresAt) return TS_FAIL('expired', '保存期限（7日間）が過ぎています。');
+  if (typeof p.saveId !== 'string' || !/^[a-z0-9]{8,32}$/.test(p.saveId)) return TS_FAIL('invalid', '保存の識別子が不正です。');
+  if (!Number.isInteger(p.step) || p.step < 1 || p.step > 5) return TS_FAIL('invalid', '保存された画面の番号が不正です。');
+  const pf = p.profile; if (!pf || typeof pf !== 'object' || ['content', 'tools', 'place', 'other'].some(k => typeof pf[k] !== 'string' || pf[k].length > TS_MAX_PROFILE) || Object.keys(pf).length !== 4) return TS_FAIL('invalid', '保存されたプロフィールが不正です。');
+  if (p.csv !== null) { const c = p.csv;
+    if (!c || typeof c !== 'object' || typeof c.name !== 'string' || c.name.length > 500 || typeof c.text !== 'string' || c.text.length > TS_MAX_TEXT || Object.keys(c).length !== 3) return TS_FAIL('invalid', '保存されたCSVの情報が不正です。');
+    if (!(c.interp === null || (typeof c.interp === 'string' && Object.prototype.hasOwnProperty.call(INTERP, c.interp)))) return TS_FAIL('invalid', '保存されたCSV形式の選択が不正です。'); }
+  if (typeof p.finals !== 'string' || typeof p.dups !== 'string' || typeof p.tools !== 'string' || !/^[BP-]*$/.test(p.finals) || !/^[usd-]*$/.test(p.dups) || !/^[BPC]*$/.test(p.tools)) return TS_FAIL('invalid', '保存された確定状態が不正です。');
+  if (p.finals.length !== p.dups.length || p.finals.length !== p.tools.length) return TS_FAIL('invalid', '保存された件数が一致しません。');
+  if (p.csv === null && (p.finals.length > 0 || p.step > 2)) return TS_FAIL('invalid', '保存された画面と明細の状態が一致しません。');
+  if (p.csv !== null && p.finals.length === 0) return TS_FAIL('invalid', '保存された明細の件数が0件です。');
+  return { ok: true, p };
+}
+function tsRebuild(p){   // 保存された元のCSVテキストから、同じ処理で、明細を作り直し、仕分けと理由を再計算する。保存時の確定状態・重複確認と、行ごとに対応づけ、ずれがあれば、復元しない
+  if (p.csv === null) return { ok: true, res: null, finals: [], dups: [] };
+  let res;
+  try { const prep = prepareStatement(p.csv.text, p.csv.name); if (prep.needsChoice && p.csv.interp === null) return TS_FAIL('invalid', '保存データに、CSV形式の選択がありません。'); res = buildStatement(prep, prep.needsChoice ? p.csv.interp : null); }
+  catch (e) { return TS_FAIL('rebuild', '保存されたCSVを読み込み直せませんでした：' + e.message); }
+  const recs = res.records; if (recs.length !== p.finals.length) return TS_FAIL('mismatch', '読み込み直した明細の件数（' + recs.length + '件）が、保存時（' + p.finals.length + '件）と一致しません。');
+  classifyAll(recs, p.profile);
+  for (let i = 0; i < recs.length; i++) {
+    if ((TS_TOOL[recs[i].toolCategory] || '?') !== p.tools[i]) return TS_FAIL('logic', '仕分けの結果が、保存時と一致しません（仕分けロジックが異なる可能性があります）。');
+    if (recs[i].dupGroup ? p.dups[i] === '-' : p.dups[i] !== '-') return TS_FAIL('mismatch', '重複候補の状態が、保存時と一致しません。');
+  }
+  return { ok: true, res, finals: [...p.finals].map(c => c === 'B' ? '事業' : c === 'P' ? '私用' : null), dups: [...p.dups].map(c => TS_DUP_BACK[c] || '') };
+}
+// ==TSCORE-END==
 /* =====================================================================
    画面（DOM）
    ===================================================================== */
@@ -953,8 +1034,8 @@ function loadText(text, fileName){
   S.pending = null;   // 新しいファイルを選んだら、前の選択待ちは破棄する
   try {
     const prep = prepareStatement(text, fileName);
-    if (prep.needsChoice) { S.pending = { prep, choice: null }; S.loadError = ''; render(); const t = document.getElementById('pendTitle'); if (t) t.focus(); live('形式を選択してください。選択するまで、読み込み済みのデータは変わりません。'); return; }
-    commitStatement(buildStatement(prep, null));
+    if (prep.needsChoice) { S.pending = { prep, choice: null /*TS:*/, text /*:TS*/ }; S.loadError = ''; render(); const t = document.getElementById('pendTitle'); if (t) t.focus(); live('形式を選択してください。選択するまで、読み込み済みのデータは変わりません。'); return; }
+    commitStatement(buildStatement(prep, null)); /*TS:*/ S.src = { text, fileName, interp: null }; S.tsKnown = null; /*:TS*/
   } catch (e) { S.loadError = e.message; }               // 失敗時は既存データを維持
   render();
   const ok = app.querySelector('.msg.ok'); if (ok) ok.focus({ preventScroll: true });
@@ -991,7 +1072,7 @@ function pendingPanel(){
       if (!P.choice) return;
       try {
         if (verdicts[INTERP_KEYS.indexOf(P.choice)].block) return;
-        commitStatement(buildStatement(P.prep, P.choice)); S.pending = null;
+        commitStatement(buildStatement(P.prep, P.choice)); /*TS:*/ S.src = { text: P.text, fileName: P.prep.fileName, interp: P.choice }; S.tsKnown = null; /*:TS*/ S.pending = null;
       } catch (e) { S.loadError = e.message; S.pending = null; }
       render(); const o = app.querySelector('.msg.ok'); if (o) o.focus({ preventScroll: true });
     } }, 'この内容で読み込む');
@@ -1429,7 +1510,7 @@ function screenConfirm(){
     h('p', { class: 'note' }, '全明細について、理由を確認して最終区分を「事業」または「私用」から選んでください。要判断の明細も、本人が選ぶまで確定されません。確定済みの明細は「変更する」でいつでも再編集できます。'),
     reclassInfo()),
     h('div', { class: 'bar' }, un, prog, h('span', { class: 'sp' }),
-      h('label', { for: 'flt', style: 'margin:0;font-weight:400' }, '絞り込み'), sel, next), gnav, bulkBox, note, gbox, list,
+      h('label', { for: 'flt', style: 'margin:0;font-weight:400' }, '絞り込み'), sel, next /*TS:*/, tsBarBtn() /*:TS*/), gnav, bulkBox, note, gbox, list,
     h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onclick: () => go(5) }, '最終確認へ進む')));
 }
 
@@ -1492,17 +1573,206 @@ function screenFinal(){
     h('div', { class: 'msg info' }, '出力列：' + OUT_HEADERS.join('／') + '（UTF-8 BOM付き）。日付・摘要・金額は、元データの表記のまま出力します。入金・返金の別は「理由」欄に記載しています。'),
     ready ? null : h('div', { class: 'msg err', role: 'status', id: 'blockWhy' }, 'CSVを出力できません：' + reasons.join('')),
     h('div', { class: 'row' }, btn, h('button', { type: 'button', class: 'btn sub', onclick: () => go(4) }, '明細の確認へ戻る')),
+    /*TS:*/ tsDoneSection(), /*:TS*/
     h('p', { class: 'note disc-inline', id: 'disclaimerInline' }, DISCLAIMER_TEXT));
 }
+
+
+// ==TEMPSAVE-START== （一時保存：localStorage を使う、唯一のブロック。本人が「一時保存」を押したときだけ書き込む。外部への通信・外部ライブラリは使わない）
+Object.assign(S, { src: null, tsKnown: null, tsDigest: null, tsInfo: null, tsRaw: undefined, tsNote: '', tsHold: false, tsBusy: false });
+const tsStore = {   // 使う保存APIは、localStorage の getItem・setItem・removeItem だけ（キーは TS_KEY のみ）
+  get(){ try { return { ok: true, v: window.localStorage.getItem(TS_KEY) }; } catch (e) { return { ok: false, err: e }; } },
+  set(json){ try { window.localStorage.setItem(TS_KEY, json); return { ok: true }; } catch (e) { return { ok: false, err: e }; } },
+  del(){ try { window.localStorage.removeItem(TS_KEY); return { ok: true }; } catch (e) { return { ok: false, err: e }; } }
+};
+const tsPad = n => String(n).padStart(2, '0');
+const tsFmt = ms => { const d = new Date(ms); return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + tsPad(d.getHours()) + ':' + tsPad(d.getMinutes()); };
+const tsNewId = () => { try { const a = new Uint8Array(12); window.crypto.getRandomValues(a); return [...a].map(x => (x % 36).toString(36)).join(''); } catch (e) { return (Date.now().toString(36) + Math.random().toString(36).slice(2)).replace(/[^a-z0-9]/g, '').slice(0, 20).padEnd(10, '0'); } };
+const tsErrText = e => !e ? '' : (e.name === 'QuotaExceededError' || /quota/i.test(String(e.name + e.message))) ? '保存できる容量が足りません。' : (e.name === 'SecurityError' ? 'このブラウザの設定では、保存できません。' : '保存の処理でエラーが起きました（' + (e.name || 'エラー') + '）。');
+function tsAsk({ title, paras, checkLabel, buttons }){   // 確認ダイアログ。押されたボタンの id（Esc などで閉じたときは null）を返す。同意チェックは初期OFF
+  return new Promise(resolve => {
+    if (typeof HTMLDialogElement !== 'function' || typeof document.createElement('dialog').showModal !== 'function') { resolve(window.confirm(title + '\n' + paras.join('\n')) ? (buttons.find(b => b.primary) || buttons[0]).id : null); return; }
+    let result = null; const dlg = h('dialog', { class: 'bulk-dlg ts-dlg', 'aria-labelledby': 'tsDlgT' }); const chk = checkLabel ? h('input', { type: 'checkbox', id: 'tsChk' }) : null; const els = [];
+    const row = h('div', { class: 'row' });
+    buttons.forEach(b => { const el = h('button', { type: 'button', class: 'btn' + (b.primary ? '' : ' sub'), id: 'ts_' + b.id, disabled: !!(b.needsCheck && chk), onclick: () => { result = b.id; dlg.close(); } }, b.label); els.push([b, el]); row.append(el); });
+    if (chk) chk.addEventListener('change', () => els.forEach(([b, el]) => { if (b.needsCheck) el.disabled = !chk.checked; }));
+    dlg.append(...[h('h3', { id: 'tsDlgT' }, title), ...paras.map(t => h('p', { class: 'ts-p' }, t)), chk ? h('label', { class: 'chkrow', for: 'tsChk' }, chk, checkLabel) : null, row].filter(Boolean));   // 配列・null を、そのまま append しない（文字列になるため）
+    dlg.addEventListener('close', () => { dlg.remove(); resolve(result); });
+    document.body.append(dlg); dlg.showModal(); (els.find(([b]) => b.initial) || els[0])[1].focus();
+  });
+}
+let tsToastTimer = null;
+function tsToast(msg, kind){   // 画面の下の表示（スクロール位置に関わらず見える。レイアウトを動かさない）。失敗・注意は、本人が閉じるまで残る。成功・お知らせは、8秒の表示
+  const old = document.getElementById('tsToast'); if (old) old.remove(); clearTimeout(tsToastTimer);
+  const prev = (document.activeElement && document.activeElement !== document.body && document.activeElement.id !== 'tsToastX') ? document.activeElement : null;
+  const el = h('div', { id: 'tsToast', class: 'tstoast ' + (kind === 'ok' ? 'ok' : 'ng') },
+    h('span', { class: 'tt-k' }, kind === 'ok' ? '【成功】' : kind === 'info' ? '【お知らせ】' : '【失敗・注意】'), h('p', { class: 'tt-m' }, msg));
+  if (kind === 'ok' || kind === 'info') { el.className = 'tstoast ok'; tsToastTimer = setTimeout(() => el.remove(), 8000); }
+  else el.append(h('button', { type: 'button', class: 'btn sub tt-x', id: 'tsToastX', onclick: () => { el.remove(); if (prev && prev.isConnected) prev.focus({ preventScroll: true }); } }, '閉じる'));
+  document.body.prepend(el);
+  if (!(kind === 'ok' || kind === 'info')) { const x = document.getElementById('tsToastX'); if (x) x.focus({ preventScroll: true }); }   // 失敗・注意：キーボード操作の人が、見落とさないよう、「閉じる」へフォーカスを移す（閉じると、元の位置へ戻す）   // 文書の先頭に置く（固定配置なので、見た目は変わらない）。キーボード（Tab）で、最初に「閉じる」へ届く
+}
+const tsStripVisible = () => { const s = document.getElementById('tsStrip'); if (!s) return false; const r = s.getBoundingClientRect(); return r.bottom > 0 && r.top < window.innerHeight; };   // ページ上部の行が、いま画面に見えているか
+function tsPutNote(msg){   // 上の行の説明を更新する。行が画面の外にあるときは、表示を保留する（ページの高さを変えて、いま見ている明細の位置を動かさないため。上に戻ると、表示される）
+  S.tsNote = msg; const vis = tsStripVisible(); S.tsHold = !vis; const e = document.getElementById('tsNote'); if (e) { e.textContent = msg; e.classList.toggle('hold', S.tsHold); } return vis;
+}
+function tsSetNote(msg, kind){   // kind：'ok'（成功）／'info'（お知らせ）／省略（失敗・注意）
+  const vis = tsPutNote(msg); live(msg);
+  if (!kind || !vis) tsToast(msg, kind || 'ng');   // 失敗・注意は、必ず表示。成功・お知らせは、上の行が見えていないときだけ（見えているときは、上の行に表示される）
+}
+function tsLoadInfo(){   // 保存の有無と日時だけを、画面の表示用に読む（書き込みはしない）
+  const g = tsStore.get(); S.tsInfo = null; S.tsRaw = g.ok ? g.v : undefined; if (!g.ok || g.v == null) return g;
+  const d = tsDecode(g.v, Date.now()); if (d.ok) S.tsInfo = { savedAt: d.p.savedAt, expiresAt: d.p.expiresAt, saveId: d.p.saveId }; else S.tsInfo = { broken: d.code, msg: d.msg };
+  return g;
+}
+function tsStatusText(){
+  const w = hasData() ? tsWork() : null, dirty = !!(w && !w.error && S.tsDigest !== null && S.tsDigest !== tsDigest(w));
+  const i = S.tsInfo;
+  if (i && !i.broken) return '最終保存 ' + tsFmt(i.savedAt) + '（期限 ' + tsFmt(i.expiresAt) + '）' + (S.tsKnown === i.saveId ? (dirty ? '　未保存の変更があります' : '') : '　現在の作業は、この保存内容とは別です');
+  if (i && i.broken) return '保存データを復元できません（「一時保存について」から削除できます）';
+  return '保存なし（「一時保存」を押したときだけ、保存されます）';
+}
+function tsWork(){ if (!hasData()) return null; return tsWorkFrom(S.profile, S.src, S.step, S.records); }
+function tsRefresh(){
+  const st = document.getElementById('tsStatus'); if (st) st.textContent = tsStatusText();
+  const nt = document.getElementById('tsNote'); if (nt) nt.textContent = S.tsNote;
+  const dn = document.getElementById('tsDoneBtn'); if (dn) dn.disabled = !S.tsInfo;
+}
+async function tempSave(){
+  if (S.tsBusy) return; S.tsBusy = true;
+  try {
+    const work = tsWork(); if (!work) { tsSetNote('保存する内容がありません（プロフィールかCSVを入力してから、押してください）。', 'info'); return; }
+    if (work.error) { tsSetNote('保存できませんでした（元のCSVの情報が、見つかりません）。現在の作業は、そのままです。'); return; }
+    const cur = tsStore.get(); if (!cur.ok) { tsSetNote('保存できませんでした：' + tsErrText(cur.err) + '現在の作業は、そのままです。'); return; }
+    let ex = null; if (cur.v != null) { const d = tsDecode(cur.v, Date.now()); if (d.ok) ex = d.p; else if (d.code !== 'expired') ex = { saveId: null, broken: true }; }
+    if (!ex) {   // 保存データがない（または期限切れ）：初回の説明と同意
+      const a = await tsAsk({ title: '一時保存の確認', paras: ['プロフィールや明細、確認状況を、このブラウザ内に一時保存します。保存データは外部に送信されません。一時保存は作業を中断・再開するための機能です。最終区分の確定やCSV出力の代わりにはなりません。', '保存期限は7日間です。期限切れのデータは、次回アクセス時など、ツールが動作しているときに削除されます。', '共有端末では一時保存を使用しないでください。ブラウザの設定や保存領域の削除によって、保存内容を復元できない場合があります。', '一時保存は、押したときだけ行われます。7日は、このツール独自の期限で、ブラウザ（Safari など）が保存領域を削除する条件とは別です。暗号化はされず、安全な隔離や、確実な削除を保証するものではありません。'],
+        checkLabel: '上記を理解し、一時保存することに同意します', buttons: [{ id: 'cancel', label: 'キャンセル', initial: true }, { id: 'ok', label: '同意して一時保存', primary: true, needsCheck: true }] });
+      if (a !== 'ok') return;
+    } else if (ex.saveId !== S.tsKnown) {   // 別の作業・別のタブの保存内容がある：上書きを明示し、確認
+      const a = await tsAsk({ title: '既存の保存内容を上書きします', paras: [ex.broken ? '壊れた（または読み取れない）保存データがあります。現在の作業で置き換えます。' : '別の作業（または別のタブ）の保存内容があります（保存日時 ' + tsFmt(ex.savedAt) + '）。現在の作業の内容で、置き換えます。置き換えた保存内容は、元に戻せません。'],
+        buttons: [{ id: 'cancel', label: 'キャンセル', initial: true }, { id: 'ok', label: '上書きして一時保存', primary: true }] });
+      if (a !== 'ok') return;
+    }
+    const cur2 = tsStore.get(); if (!cur2.ok || cur2.v !== cur.v) { tsSetNote('確認している間に、保存内容が（別のタブで）変更されました。もう一度、操作してください。保存は、行っていません。'); tsLoadInfo(); tsRefresh(); return; }
+    const w2 = tsWork(); if (!w2 || w2.error) { tsSetNote('保存できませんでした。現在の作業は、そのままです。'); return; }
+    const now = Date.now(), saveId = tsNewId(), enc = tsEncode(w2, now, saveId);
+    if (!enc.ok) { tsSetNote('保存できませんでした：' + enc.msg + '現在の作業と、以前の保存内容は、そのままです。CSVの読み込み・確認・出力は、そのまま使えます。'); return; }
+    const dry = tsRebuild(enc.p);   // 復元の予行：保存する内容から、復元と同じ処理で、明細を作り直せることを、保存の前に確認
+    if (!dry.ok) { tsSetNote('保存できませんでした：復元できない内容のため、保存しませんでした（' + dry.msg + '）。現在の作業と、以前の保存内容は、そのままです。CSVの読み込み・確認・出力は、そのまま使えます。'); return; }
+    const wr = tsStore.set(enc.json); if (!wr.ok) { tsSetNote('保存できませんでした：' + tsErrText(wr.err) + '現在の作業と、既存の保存内容は、そのままです。'); return; }
+    const rb = tsStore.get();
+    if (!rb.ok || rb.v !== enc.json) { if (cur.v != null) tsStore.set(cur.v); else tsStore.del(); tsLoadInfo(); tsRefresh(); tsSetNote('保存を確認できませんでした（保存完了としては扱いません）。現在の作業は、そのままです。'); return; }
+    S.tsKnown = saveId; S.tsDigest = tsDigest(w2); tsLoadInfo();
+    tsSetNote('一時保存しました（' + tsFmt(now) + '）。保存後の変更は、再度一時保存するまで反映されません。期限：' + tsFmt(now + TS_DAYS * TS_DAY_MS) + '。', 'ok'); tsRefresh();
+  } finally { S.tsBusy = false; }
+}
+function tsApplyRestore(p, rb){   // 検証に成功した内容を、一括で、現在の状態に置き換える（失敗した場合は、呼ばない）
+  S.profile = Object.assign({ content: '', tools: '', place: '', other: '' }, p.profile); S.pending = null; S.loadError = '';
+  if (rb.res) {
+    commitStatement(rb.res); S.src = { text: p.csv.text, fileName: p.csv.name, interp: p.csv.interp };
+    S.records.forEach((r, i) => { r.finalCategory = rb.finals[i]; r.lastEdit = 0; if (r.dupGroup) r.dupStatus = rb.dups[i]; });   // 本人が確定した値だけを戻す。未確定は、未確定のまま
+  } else { S.records = []; S.stats = null; S.src = null; S.format = null; }
+  S.step = p.step; if (!reachable(S.step)) S.step = hasProfile() ? 2 : 1;
+  S.tsKnown = p.saveId; S.tsDigest = tsDigest(tsWork()); tsLoadInfo(); render();
+}
+async function tempRestore(expectId){
+  if (S.tsBusy) return; S.tsBusy = true;
+  try {
+    const g = tsStore.get(); if (!g.ok || g.v == null) { tsSetNote('保存データが、見つかりません。', 'info'); tsLoadInfo(); tsRefresh(); return; }
+    const d = tsDecode(g.v, Date.now());
+    if (!d.ok) { tsSetNote('復元できません：' + d.msg + '現在の作業は、そのままです。' + (d.code === 'expired' ? '期限切れの保存データは、削除されます。' : '「一時保存について」から、保存データを削除できます。')); if (d.code === 'expired') tempExpire(); tsLoadInfo(); tsRefresh(); return; }
+    if (expectId && d.p.saveId !== expectId) { tsSetNote('保存内容が、別のタブで更新されました。もう一度、確認してから、選んでください。復元は、行っていません。'); tsLoadInfo(); tsRefresh(); return; }
+    if (hasData()) {
+      const a = await tsAsk({ title: '保存した作業を、再開しますか', paras: ['現在の作業内容は、保存した作業で、置き換えられます（一時保存していない変更は、失われます）。'], buttons: [{ id: 'cancel', label: 'キャンセル', initial: true }, { id: 'ok', label: '再開する', primary: true }] });
+      if (a !== 'ok') return;
+      const g2 = tsStore.get(); if (!g2.ok || g2.v !== g.v) { tsSetNote('確認している間に、保存内容が変更されました。復元は、行っていません。'); tsLoadInfo(); tsRefresh(); return; }
+    }
+    const rb = tsRebuild(d.p); if (!rb.ok) { tsSetNote('復元できません：' + rb.msg + '現在の作業は、そのままです。'); return; }
+    tsApplyRestore(d.p, rb);
+    tsSetNote('保存した作業（' + tsFmt(d.p.savedAt) + '）を再開しました。取り消し履歴は、復元後は、利用できません。未確定の明細は、未確定のままです。', 'ok'); tsRefresh();
+  } finally { S.tsBusy = false; }
+}
+async function tempDelete(kind, seen){   // kind：'manual'（本人が削除を選んだ）／'done'（作業完了）。seen：本人が、削除の対象として見た保存内容（読み取った文字列）。削除の直前に、対象が変わっていないことを、確認する。削除できたことを確認できた場合だけ、削除済みと表示する
+  if (S.tsBusy) return; S.tsBusy = true;
+  try {
+    let target = seen !== undefined ? seen : S.tsRaw; if (target === undefined) { const g0 = tsStore.get(); target = g0.ok ? g0.v : undefined; }
+    const dt = typeof target === 'string' ? tsDecode(target, Date.now()) : null, tgt = dt && dt.ok ? '削除する保存内容：' + tsFmt(dt.p.savedAt) + ' に保存したもの（期限 ' + tsFmt(dt.p.expiresAt) + '）。' : '';   // 本人が見た保存内容の日時（削除の対象の識別）
+    const cf = await tsAsk(kind === 'done'
+      ? { title: '作業完了：一時保存データを削除します', paras: [tgt + '出力したCSVを開いて、内容を確認してから、押してください。削除するのは、このブラウザ内の一時保存データだけです。現在表示している作業内容と、ダウンロード済みのCSVは、削除されません。'], buttons: [{ id: 'cancel', label: 'キャンセル', initial: true }, { id: 'ok', label: '保存データを削除する', primary: true }] }
+      : { title: '一時保存データを削除しますか', paras: [tgt + 'このブラウザ内の一時保存データを削除します。削除すると、保存した作業は、再開できなくなります。現在表示している作業内容は、削除されません。'], buttons: [{ id: 'cancel', label: 'キャンセル', initial: true }, { id: 'ok', label: '削除する', primary: true }] });
+    if (cf !== 'ok') return;
+    const g1 = tsStore.get();
+    if (g1.ok && g1.v !== target) {   // 確認している間に、保存内容が変わった（別のタブで、保存・削除された）：古い認識のままでは、削除しない
+      tsLoadInfo(); tsRefresh();
+      if (g1.v == null) { S.tsKnown = null; S.tsDigest = null; tsRefresh(); tsSetNote('保存データは、すでに削除されています（別のタブで削除されました）。', 'info'); return; }
+      const d1 = tsDecode(g1.v, Date.now());
+      const a = await tsAsk({ title: '保存内容が更新されています', paras: ['確認している間に、別のタブで、保存内容が変更されました。' + (d1.ok ? '最新の保存：' + tsFmt(d1.p.savedAt) + '（期限 ' + tsFmt(d1.p.expiresAt) + '）。' : '最新の保存データは、復元できない状態です。'), 'この最新の保存内容を削除しますか。削除すると、再開できなくなります。'], buttons: [{ id: 'cancel', label: 'キャンセル', initial: true }, { id: 'ok', label: '最新の保存内容を削除する', primary: true }] });
+      if (a !== 'ok') { tsSetNote('削除は、行っていません（保存内容が、別のタブで更新されていました）。', 'info'); return; }
+      target = g1.v;
+    }
+    const g2 = tsStore.get();   // 削除の直前に、もう一度、対象が変わっていないことを確認する（localStorage には、複数タブをまたぐ、完全な排他制御はない：この確認と削除の間の、ごく短い時間の競合は、防げない）
+    if (g2.ok && g2.v !== target) { tsLoadInfo(); tsRefresh(); tsSetNote('削除できませんでした：確認の直後に、保存内容が、さらに変更されました。削除は、行っていません。もう一度、操作してください。'); return; }
+    const r = tsStore.del(), g = tsStore.get();
+    if (!r.ok || !g.ok || g.v != null) { tsLoadInfo(); tsRefresh(); tsSetNote('削除できませんでした（削除済みとは、扱いません）。ブラウザの設定（Safari：設定→Safari→履歴とWebサイトデータを消去）から、削除してください。'); return; }
+    S.tsKnown = null; S.tsDigest = null; S.tsInfo = null; S.tsRaw = null; tsRefresh(); tsSetNote('一時保存データを削除しました。現在の作業内容と、ダウンロード済みのCSVは、そのままです。', 'ok');
+  } finally { S.tsBusy = false; }
+}
+function tempExpire(){   // 期限切れの保存データを、削除する（ツールが動作しているときだけ。ブラウザを開いていない間は、削除できない）
+  const g = tsStore.get(); if (!g.ok || g.v == null) return;
+  const d = tsDecode(g.v, Date.now()); if (d.ok || d.code !== 'expired') return;
+  const g2 = tsStore.get(); if (!g2.ok || g2.v !== g.v) { tsLoadInfo(); return; }   // 判定の後に、別のタブが保存した場合は、削除しない
+  const r = tsStore.del(), c = tsStore.get(); S.tsInfo = null;
+  S.tsNote = (r.ok && c.ok && c.v == null) ? '保存から7日が過ぎたため、一時保存データを削除しました。' : '保存期限が過ぎています（復元できません）。保存データを削除できませんでした。';
+  tsRefresh();
+}
+async function tempManage(){
+  const i = S.tsInfo; tsLoadInfo(); const seenRaw = S.tsRaw;
+  const a = await tsAsk({ title: '一時保存について', paras: ['押したときだけ、プロフィール・CSVの内容・確認状況を、このブラウザ内に保存します（外部には送信されません）。一時保存を選ばない限り、作業データは、保存されません。一時保存は作業を中断・再開するための機能です。最終区分の確定やCSV出力の代わりにはなりません。',
+      '保存期限は7日間です（このツール独自の期限。ブラウザが保存領域を削除する条件とは別なので、7日以内でも、復元できなくなる場合があります）。期限切れのデータは、ツールを開いたときなどに削除されます。ブラウザを開いていない間は、削除できません。',
+      '共有端末では使用しないでください。保存領域は、同じアドレス（github.io）の別のページと共有される場合があります。暗号化はされず、安全な隔離や、確実な削除を保証するものではありません。',
+      '保存後の変更は、再度一時保存するまで反映されません。取り消し履歴は、保存されません。',
+      S.tsInfo && !S.tsInfo.broken ? '現在の保存：' + tsFmt(S.tsInfo.savedAt) + '（期限 ' + tsFmt(S.tsInfo.expiresAt) + '）' : (S.tsInfo ? '現在の保存データは、復元できません（' + S.tsInfo.msg + '）' : '現在、保存データは、ありません。')],
+    buttons: [{ id: 'close', label: '閉じる', initial: true }].concat(S.tsInfo && !S.tsInfo.broken ? [{ id: 'restore', label: '保存した作業を再開する' }] : [], S.tsInfo ? [{ id: 'delete', label: '保存データを削除する' }] : []) });
+  if (a === 'restore') tempRestore(null); else if (a === 'delete') tempDelete('manual', seenRaw);
+}
+async function tempInit(){   // ページを開いたとき：期限切れの削除と、保存データがあれば、本人に選択肢を出す（自動では、復元しない）
+  tempExpire(); const g = tsLoadInfo(); tsRefresh();
+  if (!g.ok || g.v == null || !S.tsInfo) return;
+  if (S.tsInfo.broken) { tsSetNote('保存データを復元できません：' + S.tsInfo.msg + '「一時保存について」から削除できます。'); return; }
+  const d = tsDecode(g.v, Date.now()); if (!d.ok) return; const p = d.p, n = p.finals.length, c = [...p.finals].filter(x => x !== '-').length;
+  const a = await tsAsk({ title: '前回の一時保存があります', paras: ['保存日時：' + tsFmt(p.savedAt) + '（期限 ' + tsFmt(p.expiresAt) + '）', (p.csv ? 'CSV：' + p.csv.name + '　明細 ' + n + '件（確定済み ' + c + '件）' : 'プロフィールのみ') + '　画面：' + p.step + '／5', '「新しく始める」を選ぶと、保存データは残したまま、空の状態から始めます。'],
+    buttons: [{ id: 'restore', label: '前回の作業を再開する', primary: true, initial: true }, { id: 'new', label: '新しく始める' }, { id: 'delete', label: '保存データを削除する' }] });
+  if (a === 'restore') tempRestore(p.saveId); else if (a === 'delete') tempDelete('manual', g.v); else tsSetNote('新しく始めました。保存データは、残っています（「一時保存」を押すと、上書きの確認があります）。', 'info');
+}
+function tsStrip(){   // 全画面共通の、細い行（ステップ表示の下。固定表示にしない）
+  return h('div', { id: 'tsStrip', class: 'tsstrip' },
+    h('button', { type: 'button', class: 'btn sub', id: 'tsSaveBtn', onclick: tempSave }, '一時保存'),
+    h('span', { id: 'tsStatus', class: 'ts-status' }, tsStatusText()),
+    h('button', { type: 'button', class: 'btn sub', id: 'tsMgBtn', onclick: tempManage }, '一時保存について'),
+    h('span', { id: 'tsNote', class: 'ts-note' + (S.tsHold ? ' hold' : '') }, S.tsNote));
+}
+const tsBarBtn = () => h('button', { type: 'button', class: 'btn sub', id: 'tsBarBtn', onclick: tempSave }, '一時保存');   // 画面④の固定バー内：長い一覧の途中でも、押せる
+function tsDoneSection(){   // 画面⑤：作業完了（保存データを削除）。CSVを出力しただけでは、削除しない
+  return h('div', { class: 'ts-done' }, h('p', { class: 'note' }, '一時保存を使った場合：出力したCSVを開いて内容を確認してから、押してください。CSVを出力しただけでは、保存データは削除されません。削除するのは、このブラウザ内の一時保存データだけです。'),
+    h('button', { type: 'button', class: 'btn sub', id: 'tsDoneBtn', disabled: !S.tsInfo, onclick: () => tempDelete('done', S.tsRaw) }, '作業完了・保存データを削除'));
+}
+['click', 'input', 'change', 'toggle'].forEach(ev => document.addEventListener(ev, () => { setTimeout(tsRefresh, 0); }, true));   // 画面の表示だけを更新（書き込みはしない）
+window.addEventListener('storage', e => { if (e.key === TS_KEY || e.key === null) { tsLoadInfo(); if (S.tsKnown && !(S.tsInfo && S.tsInfo.saveId === S.tsKnown)) tsPutNote('別のタブで、保存内容が更新（または削除）されました。'); tsRefresh(); } });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { const x = document.getElementById('tsToast'); if (x) x.remove(); } });   // Esc で、画面の下の表示を閉じる（確認ダイアログが開いているときは、ダイアログの Esc を優先）
+window.addEventListener('scroll', () => { if (S.tsHold && tsStripVisible()) { S.tsHold = false; const e = document.getElementById('tsNote'); if (e) e.classList.remove('hold'); } }, { passive: true });   // 保留していた説明を、上の行が見えたときに表示する（表示を保留するだけで、スクロールの途中で、隠さない）
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { tempExpire(); tsLoadInfo(); tsRefresh(); } });
+// ==TEMPSAVE-END==
 
 /* ---- 描画 ---- */
 function render(){
   const screens = { 1: screenProfile, 2: screenLoad, 3: screenResult, 4: screenConfirm, 5: screenFinal };
-  app.replaceChildren(stepper(), screens[S.step]());
+  app.replaceChildren(stepper(), tsStrip(), screens[S.step]());
   document.getElementById('foot').replaceChildren(h('div', { class: 'disc', id: 'disclaimer' }, DISCLAIMER_TEXT));
 }
 window.addEventListener('beforeunload', e => { if (hasData()) { e.preventDefault(); e.returnValue = ''; } });
 render();
+tempInit();
 </script>
 </body>
 </html>
